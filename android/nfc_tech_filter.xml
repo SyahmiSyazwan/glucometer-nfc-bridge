@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android NFC Tech Filter for Glucometer NFC Bridge App
+  
+  Place this file at:
+  android/app/src/main/res/xml/nfc_tech_filter.xml
+  
+  This filter ensures the app is triggered when a FeliCa (NFC-F) 
+  or NDEF tag is tapped on the device.
+-->
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2">
+    <!-- FeliCa / NFC-F (for GlucoNavii NFC) -->
+    <tech-list>
+        <tech>android.nfc.tech.NfcF</tech>
+    </tech-list>
+    <!-- NDEF (for initial tag detection) -->
+    <tech-list>
+        <tech>android.nfc.tech.Ndef</tech>
+    </tech-list>
+    <!-- NdefFormatable (backup) -->
+    <tech-list>
+        <tech>android.nfc.tech.NdefFormatable</tech>
+    </tech-list>
+</resources>

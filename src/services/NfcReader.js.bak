@@ -1,0 +1,623 @@
+/**
+ * NFC Reader Service for SD Biosensor GlucoNavii NFC
+ *
+ * Uses react-native-nfc-manager with NfcTech.NfcF to read raw FeliCa
+ * memory blocks from the GlucoNavii NFC glucometer.
+ *
+ * FeliCa Protocol:
+ *   - Polling is handled automatically by NfcTech.NfcF tech request
+ *   - We use transceive() to send Read Without Encryption commands
+ *   - Each block is 16 bytes; FeliCa Lite-S has blocks 0–13 (14 blocks)
+ *
+ * Read Without Encryption (command code 0x06):
+ *   Request format (wire):  [length] [0x06] [IDm] [numServices] [serviceCode LE] [numBlocks] [blockList]
+ *   transceive format (NO length byte — Android adds it):  [0x06] [IDm] ...
+ *
+ *   Block list element (2-byte): [0x80 | (serviceListOrder << 4)] [blockNumber]
+ *
+ *   Response from transceive (NO length byte):
+ *     [0x07] [IDm: 8 bytes] [statusFlag1] [statusFlag2]
+ *     [numBlocks: 1] [blockData: numBlocks × 16 bytes]
+ *
+ *   Status flags: 0x00/0x00 = success
+ *
+ *   IMPORTANT: Android NfcF.transceive() automatically prepends the length
+ *   byte on send and strips it on receive. Do NOT include it manually.
+ */
+
+import NfcManager, { NfcTech } from 'react-native-nfc-manager';
+import { GLUCONAVII, bytesToHex } from '../utils/constants';
+
+class NfcReader {
+  /**
+   * Read glucose data from GlucoNavii NFC device
+   *
+   * @param {Object} options
+   * @param {Function} options.onStatus - Status callback (message: string)
+   * @returns {Promise<Object>} Result with blockData, serialNumber, etc.
+   */
+  async readGlucoNavii({ onStatus = () => {} } = {}) {
+    let tag = null;
+
+    try {
+      // Step 1: Request NFC-F technology
+      onStatus('Waiting for NFC-F tag...');
+      await NfcManager.requestTechnology(NfcTech.NfcF);
+
+      // Step 2: Get tag info (IDm, PMm, System Code)
+      tag = await NfcManager.getTag();
+      onStatus('Tag detected, reading device info...');
+
+      if (!tag) {
+        return { success: false, error: 'No tag found' };
+      }
+
+      // Extract IDm (Manufacture ID) - 8 bytes identifier
+      // Log raw tag object for debugging
+      console.log('[NfcReader] Raw tag object:', JSON.stringify(tag, null, 2));
+      onStatus(`Tag keys: ${Object.keys(tag || {}).join(', ')}`);
+      if (tag.id) {
+        onStatus(`Tag ID (${typeof tag.id}, len=${typeof tag.id === 'string' ? tag.id.length : '?'}): ${JSON.stringify(tag.id)}`);
+      }
+
+      // Strategy: Try multiple approaches to get the correct 8-byte IDm
+      // Priority 1: FeliCa Polling (most reliable, gives exact 8-byte IDm)
+      let idm = null;
+      let idmSource = 'unknown';
+
+      onStatus('Trying FeliCa Polling for IDm...');
+      try {
+        idm = await this._pollingForIdm();
+        if (idm && idm.length === 8) {
+          idmSource = 'polling';
+          onStatus(`IDm from Polling: ${idm.map(b => b.toString(16).padStart(2, '0')).join(' ')}`);
+        } else {
+          idm = null;
+        }
+      } catch (pollErr) {
+        console.log('[NfcReader] Polling failed:', pollErr.message);
+        onStatus(`Polling failed: ${pollErr.message}`);
+      }
+
+      // Priority 2: Extract from tag.id
+      if (!idm) {
+        idm = this._extractIdm(tag);
+        if (idm && idm.length > 0) {
+          idmSource = `tag.id (${idm.length} bytes)`;
+          onStatus(`IDm from tag.id: ${idm.length} bytes`);
+        }
+      }
+
+      if (!idm || idm.length < 1) {
+        return {
+          success: false,
+          error: `Could not extract IDm from tag. Tag keys: ${Object.keys(tag || {}).join(', ')}. tag.id=${JSON.stringify(tag?.id)}`,
+          tag,
+        };
+      }
+
+      // Pad IDm to 8 bytes if shorter (some devices return fewer bytes)
+      if (idm.length < 8) {
+        onStatus(`Warning: IDm only ${idm.length} bytes, padding to 8`);
+      }
+      while (idm.length < 8) {
+        idm.push(0x00);
+      }
+      // Truncate if longer
+      if (idm.length > 8) {
+        idm = idm.slice(0, 8);
+      }
+
+      const serialNumber = idm.map((b) => b.toString(16).padStart(2, '0')).join(':');
+      onStatus(`Device: ${serialNumber}`);
+
+      // Extract PMm (Manufacture Parameter) - 8 bytes
+      const pmm = this._extractPmm(tag);
+
+      // Step 3: Discover available services on this tag
+      onStatus('Discovering FeliCa services...');
+      const services = await this._discoverServices(idm, onStatus);
+
+      // Step 4: Read all blocks using discovered or default service codes
+      onStatus('Reading FeliCa memory blocks...');
+      const blockData = await this._readAllBlocks(idm, onStatus, services);
+
+      return {
+        success: true,
+        tag,
+        idm: bytesToHex(idm),
+        idmSource,
+        pmm: pmm ? bytesToHex(pmm) : null,
+        serialNumber,
+        systemCode: tag.systemCode || null,
+        blockData,
+        servicesFound: services,
+      };
+    } catch (err) {
+      return {
+        success: false,
+        error: err.message || 'Unknown NFC error',
+        tag,
+      };
+    } finally {
+      // Always clean up
+      try {
+        await NfcManager.cancelTechnologyRequest();
+      } catch (e) {
+        // ignore cleanup errors
+      }
+    }
+  }
+
+  /**
+   * Extract IDm from NFC-F tag object
+   * The IDm format varies by react-native-nfc-manager version and Android version:
+   *   - tag.id is typically an uppercase hex string (e.g. "02FE010203040506")
+   *   - tag.id could also be a byte array on some versions
+   *   - tag.nfcFInfo?.currentIdm may exist in newer versions (but usually doesn't)
+   */
+  _extractIdm(tag) {
+    // Try nfcFInfo first (available in newer RN NFC Manager versions)
+    if (tag.nfcFInfo?.currentIdm) {
+      console.log('[NfcReader] IDm from nfcFInfo.currentIdm');
+      return this._toByteArray(tag.nfcFInfo.currentIdm);
+    }
+
+    // Try tag.id (the standard field)
+    if (tag.id != null && tag.id !== '') {
+      console.log('[NfcReader] Processing tag.id:', typeof tag.id, JSON.stringify(tag.id));
+
+      if (typeof tag.id === 'string') {
+        // Remove all non-hex characters (colons, spaces, dashes)
+        const hexStr = tag.id.replace(/[^0-9A-Fa-f]/g, '');
+        if (hexStr.length >= 2) {
+          const bytes = [];
+          for (let i = 0; i + 1 < hexStr.length; i += 2) {
+            const val = parseInt(hexStr.substring(i, i + 2), 16);
+            if (!isNaN(val)) {
+              bytes.push(val);
+            }
+          }
+          if (bytes.length > 0) {
+            console.log('[NfcReader] Parsed IDm bytes from hex string:', bytes.length, 'bytes');
+            return bytes;
+          }
+        }
+
+        // Maybe it's a decimal string or some other encoding
+        // Try treating as numeric value
+        const numVal = Number(tag.id);
+        if (!isNaN(numVal) && numVal > 0) {
+          console.log('[NfcReader] tag.id looks numeric, trying as-is');
+          // Convert number to bytes
+          const hexFromNum = numVal.toString(16).padStart(16, '0');
+          const bytes = [];
+          for (let i = 0; i < hexFromNum.length; i += 2) {
+            bytes.push(parseInt(hexFromNum.substring(i, i + 2), 16));
+          }
+          return bytes;
+        }
+      }
+
+      if (Array.isArray(tag.id)) {
+        console.log('[NfcReader] tag.id is array, length:', tag.id.length);
+        return tag.id.slice(0, 8);
+      }
+
+      // tag.id could be a number directly
+      if (typeof tag.id === 'number') {
+        console.log('[NfcReader] tag.id is number:', tag.id);
+        const hexFromNum = tag.id.toString(16).padStart(16, '0');
+        const bytes = [];
+        for (let i = 0; i < hexFromNum.length; i += 2) {
+          bytes.push(parseInt(hexFromNum.substring(i, i + 2), 16));
+        }
+        return bytes;
+      }
+
+      // Try converting whatever it is via _toByteArray
+      const result = this._toByteArray(tag.id);
+      if (result && result.length > 0) {
+        console.log('[NfcReader] IDm from _toByteArray fallback:', result.length, 'bytes');
+        return result;
+      }
+    }
+
+    console.log('[NfcReader] tag.id is empty/null, trying techTypes check');
+
+    // If tag has NfcF tech but no id, we'll need to poll
+    return null;
+  }
+
+  /**
+   * Fallback: Use FeliCa Polling command via transceive to get IDm directly
+   * This is the most reliable way since it talks directly to the tag.
+   *
+   * Polling command (0x04):
+   *   [length=6] [0x04] [systemCode_hi] [systemCode_lo] [requestCode] [timeSlot]
+   *
+   * Response:
+   *   [length] [0x01] [IDm: 8 bytes] [PMm: 8 bytes] [requestData: 0 or 2 bytes]
+   */
+  async _pollingForIdm() {
+    const systemCodes = GLUCONAVII.POSSIBLE_SYSTEM_CODES; // [0x88B4, 0x8FC1, 0xFFFF]
+
+    for (const sc of systemCodes) {
+      try {
+        // NOTE: Do NOT include the length byte — Android NfcF.transceive() adds it
+        const cmd = [
+          0x04,                     // Polling command code
+          (sc >> 8) & 0xFF,         // System code high byte
+          sc & 0xFF,                // System code low byte
+          0x01,                     // Request code: 0x01 = request system code
+          0x0F,                     // Time slot: 0x0F = max slots
+        ];
+
+        console.log(`[NfcReader] Polling with system code 0x${sc.toString(16).padStart(4, '0')}`);
+        const response = await NfcManager.transceive(cmd);
+        console.log(`[NfcReader] Polling response:`, JSON.stringify(response));
+
+        // Response (no length byte): [0x01] [IDm(8)] [PMm(8)] [RD(0 or 2)]
+        if (response && response.length >= 9) {
+          const responseCode = response[0];
+          if (responseCode === 0x01) {
+            // Success: extract IDm from bytes 1-8
+            const idm = response.slice(1, 9);
+            console.log('[NfcReader] Got IDm from polling:', idm);
+            return idm;
+          }
+        }
+      } catch (e) {
+        console.log(`[NfcReader] Polling with 0x${sc.toString(16)} failed:`, e.message);
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Discover available FeliCa services using Request Service command (0x02)
+   * This tells us which service codes the tag actually supports.
+   *
+   * Request Service (0x02):
+   *   [length] [0x02] [IDm(8)] [numNodes(1)] [nodeCode(2,LE)] ...
+   *
+   * Response (0x03):
+   *   [length] [0x03] [IDm(8)] [numNodes(1)] [keyVersion(2,LE)] ...
+   *   keyVersion = 0xFFFF means service does not exist
+   */
+  async _discoverServices(idm, onStatus) {
+    const foundServices = [];
+
+    // Test a range of common FeliCa service codes
+    const testCodes = [
+      0x000B,  // FeliCa Lite Read-Only (NDEF)
+      0x0009,  // FeliCa Lite Read-Write
+      0x000F,  // Common alternate
+      0x1009,  // Standard FeliCa
+      0x100B,  // Standard FeliCa RO
+      0x1A88,  // Common proprietary
+    ];
+
+    try {
+      // Build Request Service command (NO length byte — Android adds it)
+      const numNodes = testCodes.length;
+      const cmd = [
+        0x02,       // Request Service command
+        ...idm,     // IDm: 8 bytes
+        numNodes,   // Number of node codes
+      ];
+
+      for (const sc of testCodes) {
+        cmd.push(sc & 0xFF);            // Low byte (LE)
+        cmd.push((sc >> 8) & 0xFF);     // High byte
+      }
+
+      console.log('[NfcReader] Request Service cmd:', JSON.stringify(cmd));
+      const response = await NfcManager.transceive(cmd);
+      console.log('[NfcReader] Request Service response:', JSON.stringify(response));
+
+      // Response (no length byte): [0x03] [IDm(8)] [numNodes] [keyVersion(2,LE)] ...
+      if (response && response.length >= 11) {
+        const respCode = response[0];
+        if (respCode === 0x03) {
+          const respNumNodes = response[9];
+          for (let i = 0; i < respNumNodes && i < testCodes.length; i++) {
+            const offset = 10 + (i * 2);
+            if (offset + 1 < response.length) {
+              const keyVer = response[offset] | (response[offset + 1] << 8);
+              if (keyVer !== 0xFFFF) {
+                foundServices.push({
+                  code: testCodes[i],
+                  keyVersion: keyVer,
+                  hex: `0x${testCodes[i].toString(16).padStart(4, '0')}`,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      if (foundServices.length > 0) {
+        onStatus(`Found ${foundServices.length} services: ${foundServices.map(s => s.hex).join(', ')}`);
+      } else {
+        onStatus('No services found via Request Service, will try defaults');
+      }
+    } catch (err) {
+      console.log('[NfcReader] Request Service failed:', err.message);
+      onStatus(`Service discovery failed: ${err.message}`);
+    }
+
+    return foundServices;
+  }
+
+  /**
+   * Extract PMm from NFC-F tag
+   */
+  _extractPmm(tag) {
+    if (tag.nfcFInfo?.currentPmm) {
+      return this._toByteArray(tag.nfcFInfo.currentPmm);
+    }
+    return null;
+  }
+
+  /**
+   * Convert various formats to byte array
+   */
+  _toByteArray(value) {
+    if (Array.isArray(value)) return value;
+    if (typeof value === 'string') {
+      const hexStr = value.replace(/[:\s-]/g, '');
+      const bytes = [];
+      for (let i = 0; i < hexStr.length; i += 2) {
+        bytes.push(parseInt(hexStr.substring(i, i + 2), 16));
+      }
+      return bytes;
+    }
+    return null;
+  }
+
+  /**
+   * Read all FeliCa blocks from the tag
+   *
+   * Strategy:
+   *   1. Try reading blocks one at a time (safest, most compatible)
+   *   2. Start with FeliCa Lite-S blocks (0–13)
+   *   3. If successful, try extended blocks
+   *   4. Stop when we get an error (end of readable memory)
+   *
+   * @param {number[]} idm - 8-byte IDm
+   * @param {Function} onStatus - Status callback
+   * @returns {Promise<string[]>} Array of hex strings (one per block)
+   */
+  async _readAllBlocks(idm, onStatus, discoveredServices = []) {
+    const blockData = [];
+
+    // Build list of service codes to try
+    // Priority: discovered services first, then defaults
+    const serviceCodesToTry = [];
+
+    // Add discovered services (most likely to work)
+    for (const svc of discoveredServices) {
+      if (!serviceCodesToTry.includes(svc.code)) {
+        serviceCodesToTry.push(svc.code);
+      }
+    }
+
+    // Add default service codes if not already in list
+    const defaults = [
+      GLUCONAVII.FELICA_SERVICE_CODE_RO,  // 0x000B
+      GLUCONAVII.FELICA_SERVICE_CODE_RW,  // 0x0009
+      0x000F,                              // Alternate RO
+      0x1009,                              // Standard FeliCa
+      0x100B,                              // Standard FeliCa RO
+    ];
+    for (const sc of defaults) {
+      if (!serviceCodesToTry.includes(sc)) {
+        serviceCodesToTry.push(sc);
+      }
+    }
+
+    // Try each service code until one works
+    for (const serviceCode of serviceCodesToTry) {
+      const scHex = `0x${serviceCode.toString(16).padStart(4, '0')}`;
+      onStatus(`Trying service code ${scHex}...`);
+      console.log(`[NfcReader] Attempting service code ${scHex}`);
+
+      try {
+        const data = await this._readBlock(idm, serviceCode, 0);
+        if (data) {
+          onStatus(`Service ${scHex} works! Reading blocks...`);
+          blockData.push(bytesToHex(data));
+
+          // This service code works - read remaining blocks
+          const maxBlocks = GLUCONAVII.MAX_BLOCKS_STANDARD;
+          return await this._readRemainingBlocks(
+            idm,
+            serviceCode,
+            1,
+            maxBlocks,
+            blockData,
+            onStatus
+          );
+        } else {
+          onStatus(`Service ${scHex}: block 0 returned null`);
+        }
+      } catch (err) {
+        onStatus(`Service ${scHex}: ${err.message}`);
+        console.log(`[NfcReader] Service ${scHex} error:`, err.message);
+      }
+    }
+
+    // None of the service codes worked
+    onStatus(`Read complete: ${blockData.length} blocks (all service codes failed)`);
+    return blockData;
+  }
+
+  /**
+   * Continue reading remaining blocks after a service code switch
+   */
+  async _readRemainingBlocks(idm, serviceCode, startBlock, maxBlocks, blockData, onStatus) {
+    for (let blockNum = startBlock; blockNum < maxBlocks; blockNum++) {
+      try {
+        const data = await this._readBlock(idm, serviceCode, blockNum);
+        if (data) {
+          blockData.push(bytesToHex(data));
+          if (blockNum % 5 === 0) {
+            onStatus(`Reading block ${blockNum}... (${blockData.length} read)`);
+          }
+        } else {
+          break;
+        }
+      } catch (err) {
+        break;
+      }
+    }
+    onStatus(`Read complete: ${blockData.length} blocks`);
+    return blockData;
+  }
+
+  /**
+   * Read a single FeliCa block using Read Without Encryption command
+   *
+   * Command 0x06: Read Without Encryption
+   *   [length] [0x06] [IDm(8)] [numServices(1)] [serviceCode(2,LE)]
+   *   [numBlocks(1)] [blockListElement(2)]
+   *
+   * Total: 1 + 1 + 8 + 1 + 2 + 1 + 2 = 16 bytes
+   *
+   * @param {number[]} idm - 8-byte IDm
+   * @param {number} serviceCode - Service code (e.g. 0x000B)
+   * @param {number} blockNum - Block number to read
+   * @returns {Promise<number[]|null>} 16-byte block data or null
+   */
+  async _readBlock(idm, serviceCode, blockNum) {
+    // Build Read Without Encryption command
+    // NOTE: Do NOT include the length byte — Android NfcF.transceive() adds it
+    const cmd = [
+      0x06,                           // Command code: Read Without Encryption
+      ...idm,                         // IDm: 8 bytes
+      0x01,                           // Number of services: 1
+      serviceCode & 0xFF,             // Service code low byte (little-endian)
+      (serviceCode >> 8) & 0xFF,      // Service code high byte
+      0x01,                           // Number of blocks: 1
+      0x80,                           // Block list element: 2-byte, service list order 0
+      blockNum & 0xFF,                // Block number
+    ];
+
+    // Log the exact command for block 0 (debugging)
+    if (blockNum === 0) {
+      console.log(`[NfcReader] ReadBlock cmd (svc=0x${serviceCode.toString(16)}):`, JSON.stringify(cmd));
+    }
+
+    // Send via transceive (raw NFC-F command)
+    const response = await NfcManager.transceive(cmd);
+
+    // Log response for block 0 (debugging)
+    if (blockNum === 0) {
+      console.log(`[NfcReader] ReadBlock response (svc=0x${serviceCode.toString(16)}):`,
+        response ? `len=${response.length} data=${JSON.stringify(response.slice(0, Math.min(30, response.length)))}` : 'null');
+    }
+
+    // Response (no length byte): [0x07] [IDm(8)] [SF1] [SF2] [numBlocks] [blockData...]
+    if (!response || response.length < 11) {
+      if (blockNum === 0) {
+        console.log('[NfcReader] Response too short or null:', response?.length);
+      }
+      return null;
+    }
+
+    const responseCode = response[0];
+    const statusFlag1 = response[9];
+    const statusFlag2 = response[10];
+
+    if (responseCode !== 0x07) {
+      if (blockNum === 0) {
+        console.log(`[NfcReader] Unexpected response code: 0x${responseCode.toString(16)}`);
+      }
+      return null;
+    }
+
+    if (statusFlag1 !== 0x00 || statusFlag2 !== 0x00) {
+      if (blockNum === 0) {
+        console.log(`[NfcReader] Status flags: 0x${statusFlag1.toString(16)}, 0x${statusFlag2.toString(16)}`);
+      }
+      return null;
+    }
+
+    // numBlocks at offset 11, block data starts at offset 12
+    // Minimum: 11 header + 1 numBlocks + 16 data = 28
+    if (response.length < 28) {
+      if (blockNum === 0) {
+        console.log('[NfcReader] Response too short for block data:', response.length);
+      }
+      return null;
+    }
+
+    // Extract block data (16 bytes starting at offset 12)
+    const blockDataStart = 12;
+    return response.slice(blockDataStart, blockDataStart + 16);
+  }
+
+  /**
+   * Try batch reading multiple blocks at once (faster but less compatible)
+   *
+   * @param {number[]} idm - 8-byte IDm
+   * @param {number} serviceCode - Service code
+   * @param {number} startBlock - Starting block number
+   * @param {number} count - Number of blocks to read (max 4 for FeliCa Lite)
+   * @returns {Promise<number[][]|null>} Array of 16-byte blocks or null
+   */
+  async _readMultipleBlocks(idm, serviceCode, startBlock, count) {
+    const blockCount = Math.min(count, 4); // FeliCa Lite-S supports max 4 blocks per read
+
+    // Build command (NO length byte — Android adds it)
+    const cmd = [
+      0x06,
+      ...idm,
+      0x01,
+      serviceCode & 0xFF,
+      (serviceCode >> 8) & 0xFF,
+      blockCount,
+    ];
+
+    // Add block list elements
+    for (let i = 0; i < blockCount; i++) {
+      cmd.push(0x80, (startBlock + i) & 0xFF);
+    }
+
+    const response = await NfcManager.transceive(cmd);
+
+    // Response (no length byte): [0x07] [IDm(8)] [SF1] [SF2] [numBlocks] [blockData...]
+    if (!response || response.length < 11) return null;
+
+    const statusFlag1 = response[9];
+    const statusFlag2 = response[10];
+
+    if (statusFlag1 !== 0x00 || statusFlag2 !== 0x00) return null;
+
+    const numBlocks = response[11];
+    const blocks = [];
+    for (let i = 0; i < numBlocks; i++) {
+      const offset = 12 + (i * 16);
+      if (offset + 16 <= response.length) {
+        blocks.push(response.slice(offset, offset + 16));
+      }
+    }
+
+    return blocks.length > 0 ? blocks : null;
+  }
+
+  /**
+   * Clean up NFC resources
+   */
+  async cleanup() {
+    try {
+      await NfcManager.cancelTechnologyRequest();
+    } catch (e) {
+      // ignore
+    }
+  }
+}
+
+export default new NfcReader();

@@ -1,0 +1,55 @@
+# React Native / Node / Android
+node_modules/
+android/app/build/
+android/build/
+ios/build/
+ios/Pods/
+*.log
+*.keystore
+*.env
+.DS_Store
+.idea/
+.vscode/
+# Misc
+*.apk
+*.ipa
+*.xcuserstate
+# OS
+Thumbs.db
+Desktop.ini
+# Test
+coverage/
+# Yarn
+.yarn/
+.yarnrc
+# Expo
+.expo/
+.expo-shared/
+# NPM
+npm-debug.log*
+# Metro
+metro-cache/
+# Gradle
+.gradle/
+build/
+# CocoaPods
+Podfile.lock
+Pods/
+# Fastlane
+fastlane/report.xml
+fastlane/screenshots/
+fastlane/test_output/
+# Buck
+buck-out/
+.buckconfig
+# Watchman
+.watchmanconfig
+# Sentry
+.sentryclirc
+# Firebase
+firebase.json
+# Misc
+*.swp
+*.swo
+# Git
+.git/
