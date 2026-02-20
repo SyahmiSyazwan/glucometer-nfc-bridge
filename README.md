@@ -2,15 +2,15 @@
 
 > **Empowering users with direct access to their own glucose data.**
 
-An open-source Android app that reads glucose data from the **SD Biosensor GlucoNavii NFC** glucometer using FeliCa/NFC-F protocol and serves it via a local HTTP bridge — giving individuals more control over their diabetes management data.
+An open-source Android app that reads glucose data from the **SD Biosensor GlucoNavii NFC** glucometer using FeliCa/NFC-F protocol and serves it via a local HTTP bridge — giving individuals more control over their diabetes management data. For your reference here is the picture of the device mentioned.
 
+![Alt text](./docs/GlucoNavii%20NFC%20Device.png)
 ---
 
 ## ⚠️ Disclaimer
 
 **This software is provided strictly for research and educational purposes only.**
 
-- This app is **NOT** a certified medical device and must **NOT** be used for clinical decision-making.
 - Do **NOT** rely on this app for medical diagnosis, treatment, or monitoring decisions.
 - Always consult a qualified healthcare professional for any medical decisions.
 - The authors and contributors assume **no liability** for any consequences arising from the use of this software.
@@ -148,13 +148,60 @@ npx react-native run-android
 
 ## Usage
 
-1. **Open the Glucometer NFC Bridge app** on your Android device
-2. Verify NFC status shows "NFC Ready" (green)
-3. Verify Bridge Server shows "Running" on port 48200
-4. **Tap "Scan GlucoNavii NFC"** and hold the glucometer near the back of your phone
-5. Wait for blocks to be read and parsed
-6. **Open your web app** in Chrome on the same device
-7. Have the web app fetch from `http://127.0.0.1:48200/api/glucometer/read`
+### Step 1: Launch the App and Verify Status
+
+Open the Glucometer NFC Bridge app on your Android device.
+
+- Confirm the green banner shows **"NFC Ready"** and **"Bridge ON"**
+- Confirm the Bridge Server section shows **Status: Running** on port **48200**
+
+<img src="docs/screenshots/01-idle-screen.jpeg" width="320" alt="App idle screen showing NFC Ready and Bridge Server Running">
+
+---
+
+### Step 2: Scan the GlucoNavii NFC Device
+
+Tap the blue **"Scan GlucoNavii NFC"** panel and hold the glucometer near the back of your phone.
+
+The app connects via NFC, reads device information and glucose measurements, and displays the results immediately.
+
+<img src="docs/screenshots/02-device-info.jpeg" width="320" alt="Device information panel showing serial number, measure count, and last scan time">
+
+---
+
+### Step 3: Review Glucose Readings
+
+Scroll down to see the parsed glucose readings — each entry shows the glucose value (mg/dL), classification, date/time, and meal context (e.g. Fasting).
+
+<img src="docs/screenshots/03-glucose-readings.jpeg" width="320" alt="Glucose readings panel showing 74 mg/dL Normal Fasting reading">
+
+---
+
+### Step 4: Use the HTTP Bridge API
+
+Open your web app or any HTTP client (e.g. Chrome DevTools, Postman) on the **same device** and call the bridge endpoints.
+
+**Check server status:**
+```
+GET http://127.0.0.1:48200/api/glucometer/ping
+```
+
+<img src="docs/screenshots/04-api-ping.jpeg" width="480" alt="API ping JSON response showing status ok">
+
+**Retrieve glucose readings:**
+```
+GET http://127.0.0.1:48200/api/glucometer/read
+```
+
+<img src="docs/screenshots/05-api-read.jpeg" width="480" alt="API read JSON response showing glucose readings array">
+
+---
+
+### Step 5: Inspect the Debug Log (Optional)
+
+Scroll to the bottom of the app to view the **Debug Log** after clicking on top right gear icon to enable debug log view. It shows raw NFC memory blocks and a timestamped event log. Useful for protocol analysis and troubleshooting.
+
+<img src="docs/screenshots/06-debug-log.jpeg" width="320" alt="Debug log showing raw NFC blocks and event log">
 
 ## API Endpoints
 
@@ -169,9 +216,11 @@ Check if the bridge app is running.
   "version": "1.0.0",
   "device": "SD Biosensor GlucoNavii NFC",
   "app": "Glucometer NFC Bridge",
-  "timestamp": "2025-01-15T10:30:00.000Z"
+  "timestamp": "2026-02-20T22:31:53.142Z"
 }
 ```
+
+<img src="docs/screenshots/04-api-ping.jpeg" width="480" alt="API ping response in browser">
 
 ### `GET /api/glucometer/read`
 
@@ -183,23 +232,27 @@ Get glucose readings from the last NFC scan.
   "success": true,
   "readings": [
     {
-      "value": 105,
+      "value": 74,
       "unit": "mg/dL",
       "event": 1,
-      "timestamp": "2025-01-15T07:30:00.000Z",
-      "classification": "Normal"
+      "timestamp": "2026-02-16T01:26:00.000Z",
+      "classification": "Normal",
+      "raw": "1a 02 10 09 1a 00 4a 20",
+      "isRawBlock": false,
+      "isHeuristic": false
     }
   ],
   "deviceInfo": {
-    "serialNumber": "39:02:00:00:28:fe:0e",
-    "idm": "39 02 00 00 28 fe 0e xx",
+    "serialNumber": "4d 30 37 4c 30 31 42 46 30 33 37 36 00 00 00 00",
     "model": "GlucoNavii NFC",
     "manufacturer": "SD Biosensor",
-    "totalBlocks": 14
+    "readTimestamp": "2026-02-20T22:23:57.218Z"
   },
   "totalReadings": 1
 }
 ```
+
+<img src="docs/screenshots/05-api-read.jpeg" width="480" alt="API read response in browser">
 
 **Response (no data):**
 ```json
